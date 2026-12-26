@@ -1,0 +1,223 @@
+package at.r0.gpsaml
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.net.VpnService
+import android.os.Build
+import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import android.os.PowerManager
+import org.infradead.libopenconnect.LibOpenConnect
+import kotlin.concurrent.thread
+
+/**
+ * System-wide VPN backed by the OpenConnect native library (built from
+ * openconnect master, OpenSSL backend, JNI). The SAML login is delegated
+ * to the default browser; the native engine receives the resulting
+ * portal-userauthcookie / prelogin-cookie through its auth-form callback
+ * and handles the GlobalProtect portal -> gateway login, CSTP, DTLS
+ * renegotiation, and the packet pump itself.
+ */
+class GpVpnService : VpnService() {
+
+    companion object {
+        const val ACTION_STATUS = "at.r0.gpsaml.STATUS"
+        const val ACTION_STOP = "at.r0.gpsaml.STOP"
+        const val EXTRA_PORTAL = "portal"
+        const val EXTRA_USERNAME = "username"
+        const val EXTRA_PRELOGIN_COOKIE = "prelogin_cookie"
+        const val EXTRA_PORTAL_COOKIE = "portal_cookie"
+        const val EXTRA_TOKEN = "token"
+        private const val NOTIF_ID = 1
+        private const val CHANNEL_ID = "gpsaml"
+    }
+
+    @Volatile private var running = false
+    private var oc: LibOpenConnect? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var connectStartId = 0
+    private var tunFd: ParcelFileDescriptor? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun reportStatus(state: String, message: String) {
+        android.util.Log.d("gpsaml", "[$state] $message")
+        sendBroadcast(Intent(ACTION_STATUS).apply {
+            setPackage(packageName)
+            putExtra("state", state).putExtra("message", message)
+        })
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            try { oc?.cancel() } catch (_: Exception) {}
+            stopSelf(connectStartId)
+            return START_NOT_STICKY
+        }
+        if (intent == null || running) return START_NOT_STICKY
+        connectStartId = startId
+        val portal = intent.getStringExtra(EXTRA_PORTAL) ?: return START_NOT_STICKY
+        val username = intent.getStringExtra(EXTRA_USERNAME) ?: return START_NOT_STICKY
+        val saml = GpProtocol.SamlAuthData(
+            username,
+            intent.getStringExtra(EXTRA_PRELOGIN_COOKIE),
+            intent.getStringExtra(EXTRA_PORTAL_COOKIE),
+            intent.getStringExtra(EXTRA_TOKEN),
+        )
+        startForeground(NOTIF_ID, buildNotification("Connecting to $portal…"))
+        running = true
+        thread(name = "gp-connect", isDaemon = true) { connect(portal, saml) }
+        return START_NOT_STICKY
+    }
+
+    private fun connect(portal: String, saml: GpProtocol.SamlAuthData) {
+        try {
+            System.loadLibrary("openconnect")
+            val identity = IdentityStore.load(this)
+            // Portal getconfig first: the gateway login needs the refreshed
+            // portal-userauthcookie it issues (direct gateway login with
+            // only the SAML prelogin-cookie is rejected).
+            reportStatus("getconfig", "Fetching portal config from $portal")
+            val portalConfig = GpHttp().portalGetconfig(portal, identity, saml)
+            val oc = object : LibOpenConnect("PAN GlobalProtect") {
+                override fun onProcessAuthForm(authForm: LibOpenConnect.AuthForm): Int {
+                    reportStatus("auth-form", "id=${authForm.authID} method=${authForm.method} " +
+                        "opts=${authForm.opts.joinToString { "${it.name}=${it.value?.take(24)}" }} error=${authForm.error}")
+                    if (authForm.error != null) {
+                        reportStatus("error", "Auth form error: ${authForm.error}")
+                        return OC_FORM_RESULT_ERR
+                    }
+                    for (opt in authForm.opts) {
+                        when (opt.name) {
+                            "portal-userauthcookie" -> (portalConfig.portalUserauthcookie ?: saml.portalUserauthcookie)?.let { opt.value = it }
+                            "portal-prelogonuserauthcookie" -> portalConfig.portalPrelogonuserauthcookie?.let { opt.value = it }
+                            "prelogin-cookie" -> saml.preloginCookie?.let { opt.value = it }
+                            "user" -> if (opt.value.isNullOrEmpty()) opt.value = saml.username
+                            "passwd" -> if (opt.value.isNullOrEmpty()) opt.value = "SAMLPASS"
+                            "token" -> saml.token?.let { opt.value = it }
+                        }
+                    }
+                    reportStatus("auth-form-filled", "opts=${authForm.opts.joinToString { "${it.name}=${it.value?.take(24)}" }}")
+                    return OC_FORM_RESULT_OK
+                }
+
+                override fun onProtectSocket(fd: Int) {
+                    if (!protect(fd)) reportStatus("error", "protect($fd) failed")
+                }
+
+                override fun onValidatePeerCert(msg: String): Int {
+                    reportStatus("cert", "accepting server cert: $msg")
+                    return 0 // PoC: accept server cert
+                }
+                override fun onProgress(level: Int, msg: String) {
+                    reportStatus("openconnect", msg.trim())
+                }
+            }
+            this.oc = oc
+            oc.setLogLevel(LibOpenConnect.PRG_TRACE)
+            oc.setReportedOS("android")
+            oc.setLocalName(identity.computer)
+            reportStatus("init", "setProtocol=${oc.setProtocol("gp")}")
+            if (oc.parseURL("https://$portal") != 0) {
+                reportStatus("error", "Could not parse portal address $portal")
+                stopSelf(); return
+            }
+            // getconfig already ran; the native engine now does gateway
+            // prelogin + login with the refreshed portal cookies.
+            if (saml.preloginCookie.isNullOrEmpty() && portalConfig.portalUserauthcookie.isNullOrEmpty()) {
+                reportStatus("error", "SAML result has no usable cookie")
+                stopSelf(); return
+            }
+            oc.setUrlpath("gateway:prelogin-cookie")
+            reportStatus("auth", "Authenticating via gateway:prelogin-cookie")
+            val ret = oc.obtainCookie()
+            if (ret != 0) {
+                reportStatus("error", "obtainCookie() failed ($ret)")
+                stopSelf(); return
+            }
+            reportStatus("cstp", "Opening tunnel")
+            if (oc.makeCSTPConnection() != 0) {
+                reportStatus("error", "makeCSTPConnection() failed")
+                stopSelf(); return
+            }
+            val ip = oc.getIPInfo()
+            val builder = Builder()
+                .setSession("GlobalProtect")
+                .setMtu(if (ip.MTU < 576) 576 else ip.MTU)
+                .setBlocking(false)
+            if (ip.addr != null && ip.netmask != null) {
+                builder.addAddress(ip.addr, prefixLength(ip.netmask))
+            }
+            if (ip.netmask6 != null) {
+                val parts = ip.netmask6.split("/")
+                if (parts.size == 2) builder.addAddress(parts[0], parts[1].toIntOrNull() ?: 64)
+            }
+            val routes = ip.splitIncludes.ifEmpty { listOf("0.0.0.0/0") }
+            for (route in routes) {
+                val parts = route.split("/")
+                if (parts.size == 2) builder.addRoute(parts[0], parts[1].toIntOrNull() ?: 32)
+            }
+            for (dns in ip.DNS) {
+                try { builder.addDnsServer(dns) } catch (_: Exception) { /* bad DNS entry */ }
+            }
+            val pfd: ParcelFileDescriptor? = builder.establish()
+            if (pfd == null || oc.setupTunFD(pfd.fd) != 0) {
+                reportStatus("error", "setupTunFD failed")
+                stopSelf(); return
+            }
+            tunFd = pfd
+            oc.setupDTLS(60)
+            // Keep the CPU awake so DPD/keepalives keep the tunnel alive
+            // through Doze; released in onDestroy.
+            wakeLock = getSystemService(PowerManager::class.java).newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK, "gpsaml:vpn").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            startForeground(NOTIF_ID, buildNotification("Connected to $portal"))
+            reportStatus("connected", "Connected (${ip.addr ?: ip.addr6 ?: "unknown"})")
+            while (oc.mainloop(300, LibOpenConnect.RECONNECT_INTERVAL_MIN) >= 0) {
+                // mainloop returns >= 0 on reconnect; keep pumping.
+            }
+        } catch (e: Exception) {
+            reportStatus("error", e.message ?: e.javaClass.simpleName)
+        } finally {
+            running = false
+            try { oc?.destroy() } catch (_: Exception) {}
+            try { tunFd?.close() } catch (_: Exception) {}
+            tunFd = null
+            stopSelf(connectStartId)
+        }
+    }
+
+    override fun onDestroy() {
+        running = false
+        try { oc?.cancel() } catch (_: Exception) {}
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
+        super.onDestroy()
+    }
+
+    private fun buildNotification(text: String): Notification {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "GlobalProtect VPN", NotificationManager.IMPORTANCE_LOW))
+        }
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentTitle("GlobalProtect")
+            .setContentText(text)
+            .build()
+    }
+
+    private fun prefixLength(netmask: String): Int {
+        var bits = 0
+        for (part in netmask.split('.')) {
+            var v = part.toIntOrNull() ?: return 24
+            while (v and 1 != 0) { bits++; v = v ushr 1 }
+        }
+        return bits
+    }
+}

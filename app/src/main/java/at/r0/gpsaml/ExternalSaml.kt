@@ -1,0 +1,94 @@
+package at.r0.gpsaml
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import java.net.InetAddress
+import java.net.ServerSocket
+import kotlin.concurrent.thread
+
+/**
+ * Delegates SAML login to the default browser (e.g. Firefox), where passkeys
+ * work natively — embedded WebViews cannot do WebAuthn for an RP the app
+ * is not Digital-Asset-Links-associated with (idp.example.com has no
+ * assetlinks.json for us).
+ *
+ * An Intent cannot POST, so for POST saml-requests a one-shot loopback page
+ * auto-submits the IdP form. After login the PAN post-auth page navigates to
+ * `globalprotectcallback:<base64 html>` (see SamlCallbackActivity).
+ */
+object ExternalSaml {
+
+    fun launch(context: Context, saml: GpProtocol.SamlPrelogin) {
+        if (saml.method == "REDIRECT") {
+            openBrowser(context, saml.request)
+            return
+        }
+        val form = GpProtocol.parseSamlForm(saml.request)
+        val server = LoopbackFormServer(form, timeoutSeconds = saml.timeoutSeconds.coerceIn(30, 600))
+        val url = server.start()
+        openBrowser(context, url)
+    }
+
+    private fun openBrowser(context: Context, url: String) {
+        // No setPackage/chooser: let the system default browser (Firefox) handle it.
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        })
+    }
+}
+
+/** Serves one auto-submitting copy of the SAML form from 127.0.0.1, then exits. */
+private class LoopbackFormServer(private val form: GpProtocol.SamlForm, private val timeoutSeconds: Int) {
+
+    private var socket: ServerSocket? = null
+
+    fun start(): String {
+        socket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val port = socket!!.localPort
+        thread(name = "gp-loopback", isDaemon = true) {
+            try {
+                socket!!.soTimeout = timeoutSeconds * 1000
+                val conn = socket!!.accept()
+                // Drain request headers WITHOUT closing the input stream
+                // (closing a Socket input stream closes the socket itself).
+                val input = conn.getInputStream()
+                var emptyLine = false
+                while (!emptyLine) {
+                    var line = ""
+                    while (true) {
+                        val b = input.read()
+                        if (b == -1) break
+                        if (b == '\n'.code) break
+                        if (b != '\r'.code) line += b.toChar()
+                    }
+                    emptyLine = line.isEmpty()
+                }
+                val page = renderPage()
+                val bytes = page.toByteArray(Charsets.UTF_8)
+                conn.getOutputStream().use { out ->
+                    out.write("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: $bytes\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.write(bytes)
+                    out.flush()
+                }
+                conn.close()
+            } catch (_: Exception) { /* browser never came, or timed out */ }
+            finally { try { socket?.close() } catch (_: Exception) {} }
+        }
+        return "http://127.0.0.1:$port/"
+    }
+
+    private fun renderPage(): String {
+        val inputs = form.fields.entries.joinToString("\n") {
+            """<input type="hidden" name="${escapeAttr(it.key)}" value="${escapeAttr(it.value)}" />"""
+        }
+        return """<!doctype html><html><head><meta charset="utf-8"><title>Redirecting to sign-in…</title></head>
+<body><form id="f" method="POST" action="${escapeAttr(form.action)}">$inputs
+<p>Continuing to your identity provider…</p>
+<button type="submit">Continue to sign in</button></form>
+<script>document.getElementById('f').submit();</script></body></html>"""
+    }
+
+    private fun escapeAttr(s: String): String = s
+        .replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+}
