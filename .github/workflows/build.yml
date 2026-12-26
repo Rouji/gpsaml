@@ -21,6 +21,10 @@ jobs:
           java-version: "17"
 
       - uses: android-actions/setup-android@v3
+        with:
+          # Legacy `tools` package was removed from the SDK repository;
+          # the default `packages: tools platform-tools` fails on runners.
+          packages: platform-tools
 
       - uses: gradle/actions/setup-gradle@v4
 
