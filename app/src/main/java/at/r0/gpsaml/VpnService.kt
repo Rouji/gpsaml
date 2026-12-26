@@ -6,7 +6,6 @@ import android.app.NotificationManager
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
-import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import org.infradead.libopenconnect.LibOpenConnect
@@ -26,6 +25,8 @@ class GpVpnService : VpnService() {
     companion object {
         const val ACTION_STATUS = "at.r0.gpsaml.STATUS"
         const val ACTION_STOP = "at.r0.gpsaml.STOP"
+        /** True while a connect attempt is running or the tunnel is up. */
+        @Volatile var active = false
         const val EXTRA_PORTAL = "portal"
         const val EXTRA_USERNAME = "username"
         const val EXTRA_PRELOGIN_COOKIE = "prelogin_cookie"
@@ -33,6 +34,7 @@ class GpVpnService : VpnService() {
         const val EXTRA_TOKEN = "token"
         private const val NOTIF_ID = 1
         private const val CHANNEL_ID = "gpsaml"
+        private const val FGS_SPECIAL_USE = 0x40000000 // Service.FOREGROUND_SERVICE_TYPE_SPECIAL_USE (1 << 30)
     }
 
     @Volatile private var running = false
@@ -41,7 +43,8 @@ class GpVpnService : VpnService() {
     private var connectStartId = 0
     private var tunFd: ParcelFileDescriptor? = null
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    // No onBind override: VpnService's own onBind must return its binder
+    // for the system to bind the VPN service (prepare()/always-on flows).
 
     private fun reportStatus(state: String, message: String) {
         android.util.Log.d("gpsaml", "[$state] $message")
@@ -54,7 +57,10 @@ class GpVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             try { oc?.cancel() } catch (_: Exception) {}
-            stopSelf(connectStartId)
+            // Stop this startId; the connect thread's finally stops
+            // connectStartId. Stopping only one leaves the other pending
+            // and the service never destroys.
+            stopSelf(startId)
             return START_NOT_STICKY
         }
         if (intent == null || running) return START_NOT_STICKY
@@ -68,8 +74,10 @@ class GpVpnService : VpnService() {
             intent.getStringExtra(EXTRA_PORTAL_COOKIE),
             intent.getStringExtra(EXTRA_TOKEN),
         )
-        startForeground(NOTIF_ID, buildNotification("Connecting to $portal…"))
+        goForeground(buildNotification("Connecting to $portal…"))
         running = true
+        active = true
+        GpTileService.refreshTile()
         thread(name = "gp-connect", isDaemon = true) { connect(portal, saml) }
         return START_NOT_STICKY
     }
@@ -159,6 +167,13 @@ class GpVpnService : VpnService() {
             }
             this.oc = oc
             oc.setLogLevel(LibOpenConnect.PRG_INFO)
+            // Optional CA bundle (PEM) at filesDir/ca.pem: when present, TLS
+            // verification uses it instead of falling back to TOFU pinning.
+            // Push with: adb push ca.pem /data/data/at.r0.gpsaml/files/ca.pem
+            java.io.File(filesDir, "ca.pem").takeIf { it.isFile }?.let { ca ->
+                oc.setCAFile(ca.absolutePath)
+                reportStatus("init", "Using CA bundle ${ca.name}")
+            }
             oc.setReportedOS("android")
             oc.setLocalName(identity.computer)
             reportStatus("init", "setProtocol=${oc.setProtocol("gp")}")
@@ -218,7 +233,7 @@ class GpVpnService : VpnService() {
                 setReferenceCounted(false)
                 acquire()
             }
-            startForeground(NOTIF_ID, buildNotification("Connected to $portal"))
+            goForeground(buildNotification("Connected to $portal"))
             reportStatus("connected", "Connected (${ip.addr ?: ip.addr6 ?: "unknown"})")
             while (oc.mainloop(300, LibOpenConnect.RECONNECT_INTERVAL_MIN) >= 0) {
                 // mainloop returns >= 0 on reconnect; keep pumping.
@@ -227,9 +242,12 @@ class GpVpnService : VpnService() {
             reportStatus("error", e.message ?: e.javaClass.simpleName)
         } finally {
             running = false
+            active = false
+            GpTileService.refreshTile()
             try { oc?.destroy() } catch (_: Exception) {}
             try { tunFd?.close() } catch (_: Exception) {}
             tunFd = null
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(connectStartId)
         }
     }
@@ -241,11 +259,26 @@ class GpVpnService : VpnService() {
         super.onDestroy()
     }
 
+    /** Promote to foreground with the manifest-declared specialUse type
+     *  (API 34+ requires the type explicitly; older APIs use the 2-arg form). */
+    private fun goForeground(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // Service.FOREGROUND_SERVICE_TYPE_SPECIAL_USE (1 << 30); the SDK
+            // stubs don't expose the constant, so pass the bit value.
+            startForeground(NOTIF_ID, notification, FGS_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+    }
+
     private fun buildNotification(text: String): Notification {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(CHANNEL_ID, "GlobalProtect VPN", NotificationManager.IMPORTANCE_LOW))
         }
+        // Posted once via startForeground (required by the system). Users
+        // may swipe it away on Android 14+; that only hides the indicator,
+        // the tunnel keeps running.
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentTitle("GlobalProtect")

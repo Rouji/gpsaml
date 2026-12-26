@@ -20,20 +20,29 @@ import kotlin.concurrent.thread
  */
 object ExternalSaml {
 
-    fun launch(context: Context, saml: GpProtocol.SamlPrelogin) {
+    /**
+     * @param launch how to open the URL: MainActivity passes
+     * [Context.startActivity]; the Quick Settings tile passes
+     * [TileService.startActivityAndCollapse] via a PendingIntent, since
+     * starting an activity from a service is not allowed otherwise.
+     */
+    fun launch(
+        context: Context,
+        saml: GpProtocol.SamlPrelogin,
+        launch: (Intent) -> Unit = { context.startActivity(it) },
+    ) {
         if (saml.method == "REDIRECT") {
-            openBrowser(context, saml.request)
+            openBrowser(launch, saml.request)
             return
         }
         val form = GpProtocol.parseSamlForm(saml.request)
         val server = LoopbackFormServer(form, timeoutSeconds = saml.timeoutSeconds.coerceIn(30, 600))
-        val url = server.start()
-        openBrowser(context, url)
+        openBrowser(launch, server.start())
     }
 
-    private fun openBrowser(context: Context, url: String) {
+    private fun openBrowser(launch: (Intent) -> Unit, url: String) {
         // No setPackage/chooser: let the system default browser (Firefox) handle it.
-        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+        launch(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         })
     }

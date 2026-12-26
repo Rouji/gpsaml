@@ -13,15 +13,22 @@ object SamlSession {
 
     data class PendingResult(val portal: String, val data: GpProtocol.SamlAuthData)
 
+    /** Consumed pending marker. [headless] means the login was started from
+     *  the Quick Settings tile: the callback starts the VPN directly,
+     *  without MainActivity or its confirmation dialog. */
+    data class Pending(val portal: String, val headless: Boolean)
+
     private var pendingPortal: String? = null
+    private var pendingHeadless: Boolean = false
     private var pendingExpiresAt: Long = 0L
     private var resultPortal: String? = null
     private var result: GpProtocol.SamlAuthData? = null
     private var resultExpiresAt: Long = 0L
 
-    fun begin(portal: String) {
+    fun begin(portal: String, headless: Boolean = false) {
         synchronized(this) {
             pendingPortal = portal
+            pendingHeadless = headless
             pendingExpiresAt = System.currentTimeMillis() + TTL_MS
             resultPortal = null
             result = null
@@ -38,12 +45,13 @@ object SamlSession {
     }
 
     /** Consumes the pending marker (single-use); null if absent/expired. */
-    fun consumePending(): String? = synchronized(this) {
+    fun consumePending(): Pending? = synchronized(this) {
         if (!hasPendingLocked()) return@synchronized null
-        val portal = pendingPortal
+        val pending = Pending(pendingPortal!!, pendingHeadless)
         pendingPortal = null
+        pendingHeadless = false
         pendingExpiresAt = 0L
-        portal
+        pending
     }
 
     private fun hasPendingLocked(): Boolean {

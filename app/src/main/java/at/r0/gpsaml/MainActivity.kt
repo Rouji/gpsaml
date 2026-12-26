@@ -40,6 +40,8 @@ class MainActivity : Activity() {
         getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_LAST_PORTAL, null)
             ?.takeIf { it.isNotBlank() }?.let { portalField.setText(it) }
         statusView = findViewById(R.id.status)
+        // No auto-connect here: the Quick Settings tile starts its own
+        // headless flow and never launches this activity.
         useBrowser = findViewById(R.id.use_browser)
         findViewById<Button>(R.id.connect).setOnClickListener { onConnect() }
         findViewById<Button>(R.id.disconnect).setOnClickListener {
@@ -230,8 +232,9 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        private const val PREFS = "gpsaml"
-        private const val KEY_LAST_PORTAL = "last-portal"
+        // Read by GpTileService for its headless flow.
+        const val PREFS = "gpsaml"
+        const val KEY_LAST_PORTAL = "last-portal"
         private const val REQ_SAML = 1
         private const val REQ_VPN_PREPARE = 2
         private const val REQ_NOTIFICATIONS = 3

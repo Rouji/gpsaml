@@ -9,7 +9,7 @@
 
     <application
         android:label="GlobalProtect SAML"
-        android:icon="@drawable/ic_launcher"
+        android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:supportsRtl="true"
         android:theme="@style/AppTheme">
@@ -51,6 +51,16 @@
                     android:pathPrefix="/globalprotectcallback" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".GpTileService"
+            android:exported="true"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:icon="@drawable/ic_tile"
+            android:label="GlobalProtect VPN">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
         <service
             android:name=".GpVpnService"
             android:exported="false"
