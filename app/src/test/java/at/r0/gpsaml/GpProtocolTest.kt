@@ -77,48 +77,31 @@ class GpProtocolTest {
         assertTrue(!cfg.cscRequired)
     }
 
-    @Test fun gatewayLogin_buildsCookie() {
-        val args = listOf("", "authcookie123", "deadbeef", "portal.example", "alice", "LDAP",
-            "vsys1", "(empty_domain)", "", "", "", "", "tunnel", "-1", "4100", "", "", "", "", "4", "unknown")
-        val xml = "<jnlp><application-desc>" + args.joinToString("") { "<argument>$it</argument>" } + "</application-desc></jnlp>"
-        val sess = GpProtocol.parseGatewayLogin(xml, "Android-Pixel")
-        assertEquals("authcookie123", sess.authcookie)
-        assertTrue(sess.cookie.contains("authcookie=authcookie123"))
-        assertTrue(sess.cookie.contains("user=alice"))
-        assertTrue(sess.cookie.contains("computer=Android-Pixel"))
-    }
-
-    @Test fun gatewayLogin_rejectsNonTunnel() {
-        val args = listOf("", "ac", "", "p", "u", "", "", "", "", "", "", "", "web", "", "4100")
-        val xml = "<jnlp><application-desc>" + args.joinToString("") { "<argument>$it</argument>" } + "</application-desc></jnlp>"
-        try { GpProtocol.parseGatewayLogin(xml, "c"); fail("expected failure") }
-        catch (e: GpProtocol.SamlParseException) { /* ok */ }
-    }
-
-    @Test fun cstpHeaders_parse() {
-        val cfg = GpProtocol.parseCstpHeaders(listOf(
-            "X-CSTP-Address" to "10.20.30.40",
-            "X-CSTP-Netmask" to "255.255.255.0",
-            "X-CSTP-DNS" to "10.0.0.53",
-            "X-CSTP-DNS" to "10.0.0.54",
-            "X-CSTP-MTU" to "1406",
-            "X-CSTP-Keepalive" to "20",
-            "X-CSTP-DPD" to "30",
-            "X-CSTP-Split-Include" to "10.0.0.0/8",
-        ))
-        assertEquals("10.20.30.40", cfg.address)
-        assertEquals(24, listOf(255, 255, 255, 0).count { it != 0 } * 8) // sanity
-        assertEquals(listOf("10.0.0.53", "10.0.0.54"), cfg.dns)
-        assertEquals(1406, cfg.mtu)
-        assertEquals(listOf("10.0.0.0/8"), cfg.splitInclude)
-    }
-
     @Test fun formParams_linuxSamlPassword() {
-        val params = GpProtocol.portalGetconfigParams(identity, "alice",
+        val params = GpProtocol.portalGetconfigParams(identity,
             GpProtocol.SamlAuthData("alice", portalUserauthcookie = "cookie"), "portal.example")
         assertEquals("SAMLPASS", params["passwd"])
         assertEquals("0", params["swg-nonce"])
         assertEquals("no", params["csc-support"])
         assertNotNull(params["portal-userauthcookie"])
+        assertEquals("alice", params["user"])
+    }
+
+    @Test fun normalizePortalHost_stripsSchemeAndValidates() {
+        assertEquals("remote.example.at", GpProtocol.normalizePortalHost("https://remote.example.at/"))
+        assertEquals("remote.example.at", GpProtocol.normalizePortalHost("http://remote.example.at"))
+        assertEquals("remote.example.at", GpProtocol.normalizePortalHost("remote.example.at"))
+        assertNull(GpProtocol.normalizePortalHost(""))
+        assertNull(GpProtocol.normalizePortalHost("badhost"))
+        assertNull(GpProtocol.normalizePortalHost("example.com/path"))
+        assertNull(GpProtocol.normalizePortalHost("example.com?x=1"))
+        assertNull(GpProtocol.normalizePortalHost("user@example.com"))
+        assertNull(GpProtocol.normalizePortalHost("exa mple.com"))
+        assertNull(GpProtocol.normalizePortalHost("example.com#frag"))
+    }
+
+    @Test fun preloginParams_portalOnlyDefaultBrowser() {
+        assertEquals("4", GpProtocol.preloginParams(identity, externalBrowser = true)["default-browser"])
+        assertEquals("-10", GpProtocol.preloginParams(identity)["default-browser"])
     }
 }

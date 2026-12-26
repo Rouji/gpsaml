@@ -67,6 +67,9 @@ class SamlActivity : Activity() {
             javaScriptEnabled = true
             domStorageEnabled = true
             setSupportZoom(false)
+            setAllowFileAccess(false)
+            setAllowContentAccess(false)
+            cacheMode = WebSettings.LOAD_NO_CACHE
             // Browser UA on purpose: Keycloak/MFA pages expect a browser,
             // the PAN ACS result page is UA-agnostic.
             userAgentString = WebSettings.getDefaultUserAgent(this@SamlActivity)
@@ -82,9 +85,9 @@ class SamlActivity : Activity() {
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
                 val callback = when {
-                    url.startsWith("globalprotectcallback:") -> url
-                    url.startsWith("https://applink.gpcloudservice.com/globalprotectcallback/") ->
-                        "globalprotectcallback:" + url.removePrefix("https://applink.gpcloudservice.com/globalprotectcallback/")
+                    url.startsWith("globalprotectcallback:", ignoreCase = true) -> url
+                    url.startsWith("https://applink.gpcloudservice.com/globalprotectcallback/", ignoreCase = true) ->
+                        "globalprotectcallback:" + url.substringAfter("globalprotectcallback/", "")
                     else -> null
                 }
                 if (callback != null) {
@@ -95,7 +98,8 @@ class SamlActivity : Activity() {
                     }
                     return true
                 }
-                return false
+                // Block non-HTTPS navigation except the callback scheme.
+                return !url.startsWith("https://", ignoreCase = true)
             }
 
             override fun onPageFinished(view: WebView, url: String) {
@@ -160,6 +164,16 @@ class SamlActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         timeoutRunnable?.let { handler.removeCallbacks(it) }
-        webView.destroy()
+        if (::webView.isInitialized) {
+            try {
+                CookieManager.getInstance().removeAllCookies(null)
+                CookieManager.getInstance().flush()
+            } catch (_: Exception) {}
+            try {
+                webView.clearCache(true)
+                webView.clearHistory()
+                webView.destroy()
+            } catch (_: Exception) {}
+        }
     }
 }

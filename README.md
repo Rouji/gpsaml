@@ -59,11 +59,12 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
   → applink callback → getconfig → native gateway login → tunnel up
   (`tun0` 10.100.2.219, DNS via tunnel, network validated).
 * Unit tests: prelogin, SAML HTML/`globalprotectcallback`, getconfig,
-  JNLP login, CSTP header parsing, form params.
+  form params, portal-host normalization.
 
 ## Known limits
 
 * arm64-v8a only (add ABIs by rerunning the native build per-arch).
-* Debug build only; no release signing.
+* Release builds are debug-signed (no release keystore in this PoC);
+  swap in a real signingConfig for distribution.
 * Portals requiring CSC/HIP posture checks fail with a clear error
   (getconfig sends `csc-support=no`).

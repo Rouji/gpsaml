@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.security.SecureRandom
 import kotlin.concurrent.thread
 
 /**
@@ -42,6 +43,8 @@ object ExternalSaml {
 private class LoopbackFormServer(private val form: GpProtocol.SamlForm, private val timeoutSeconds: Int) {
 
     private var socket: ServerSocket? = null
+    private val token: String = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        .joinToString("") { "%02x".format(it) }
 
     fun start(): String {
         socket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
@@ -53,15 +56,19 @@ private class LoopbackFormServer(private val form: GpProtocol.SamlForm, private 
                 // Drain request headers WITHOUT closing the input stream
                 // (closing a Socket input stream closes the socket itself).
                 val input = conn.getInputStream()
+                val firstLine = readLine(input)
+                val requestPath = firstLine?.split(' ')?.getOrNull(1)
+                if (requestPath != "/$token") {
+                    conn.getOutputStream().use { out ->
+                        out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                    }
+                    conn.close()
+                    return@thread
+                }
                 var emptyLine = false
                 while (!emptyLine) {
-                    var line = ""
-                    while (true) {
-                        val b = input.read()
-                        if (b == -1) break
-                        if (b == '\n'.code) break
-                        if (b != '\r'.code) line += b.toChar()
-                    }
+                    val line = readLine(input) ?: ""
                     emptyLine = line.isEmpty()
                 }
                 val page = renderPage()
@@ -75,7 +82,20 @@ private class LoopbackFormServer(private val form: GpProtocol.SamlForm, private 
             } catch (_: Exception) { /* browser never came, or timed out */ }
             finally { try { socket?.close() } catch (_: Exception) {} }
         }
-        return "http://127.0.0.1:$port/"
+        return "http://127.0.0.1:$port/$token"
+    }
+
+    private fun readLine(input: java.io.InputStream): String? {
+        var line = ""
+        var sawAny = false
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (sawAny) line else null
+            sawAny = true
+            if (b == '\n'.code) break
+            if (b != '\r'.code) line += b.toChar()
+        }
+        return line
     }
 
     private fun renderPage(): String {

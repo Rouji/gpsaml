@@ -1,5 +1,5 @@
---- /tmp/opencode/oc-pristine/auth-globalprotect.c	2026-12-26 02:04:56.588633563 +0100
-+++ /tmp/opencode/oc/auth-globalprotect.c	2026-12-26 02:00:21.433299507 +0100
+--- a/auth-globalprotect.c
++++ b/auth-globalprotect.c
 @@ -167,6 +167,36 @@
  	if (asprintf(&opt2->label, "%s: ", ctx->alt_secret ? : password_label ? : _("Password")) == 0)
  		goto nomem;

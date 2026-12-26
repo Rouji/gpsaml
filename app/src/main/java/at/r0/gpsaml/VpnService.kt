@@ -3,7 +3,6 @@ package at.r0.gpsaml
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
@@ -11,6 +10,7 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import org.infradead.libopenconnect.LibOpenConnect
+import java.security.MessageDigest
 import kotlin.concurrent.thread
 
 /**
@@ -59,7 +59,8 @@ class GpVpnService : VpnService() {
         }
         if (intent == null || running) return START_NOT_STICKY
         connectStartId = startId
-        val portal = intent.getStringExtra(EXTRA_PORTAL) ?: return START_NOT_STICKY
+        val portal = intent.getStringExtra(EXTRA_PORTAL)?.let { GpProtocol.normalizePortalHost(it) }
+            ?: return START_NOT_STICKY
         val username = intent.getStringExtra(EXTRA_USERNAME) ?: return START_NOT_STICKY
         val saml = GpProtocol.SamlAuthData(
             username,
@@ -81,11 +82,11 @@ class GpVpnService : VpnService() {
             // portal-userauthcookie it issues (direct gateway login with
             // only the SAML prelogin-cookie is rejected).
             reportStatus("getconfig", "Fetching portal config from $portal")
-            val portalConfig = GpHttp().portalGetconfig(portal, identity, saml)
+            val portalConfig = GpHttp.portalGetconfig(portal, identity, saml)
             val oc = object : LibOpenConnect("PAN GlobalProtect") {
                 override fun onProcessAuthForm(authForm: LibOpenConnect.AuthForm): Int {
                     reportStatus("auth-form", "id=${authForm.authID} method=${authForm.method} " +
-                        "opts=${authForm.opts.joinToString { "${it.name}=${it.value?.take(24)}" }} error=${authForm.error}")
+                        "fields=${authForm.opts.joinToString { it.name }} error=${authForm.error}")
                     if (authForm.error != null) {
                         reportStatus("error", "Auth form error: ${authForm.error}")
                         return OC_FORM_RESULT_ERR
@@ -96,11 +97,11 @@ class GpVpnService : VpnService() {
                             "portal-prelogonuserauthcookie" -> portalConfig.portalPrelogonuserauthcookie?.let { opt.value = it }
                             "prelogin-cookie" -> saml.preloginCookie?.let { opt.value = it }
                             "user" -> if (opt.value.isNullOrEmpty()) opt.value = saml.username
-                            "passwd" -> if (opt.value.isNullOrEmpty()) opt.value = "SAMLPASS"
+                            "passwd" -> if (opt.value.isNullOrEmpty()) opt.value = GpProtocol.SAMPASS
                             "token" -> saml.token?.let { opt.value = it }
                         }
                     }
-                    reportStatus("auth-form-filled", "opts=${authForm.opts.joinToString { "${it.name}=${it.value?.take(24)}" }}")
+                    reportStatus("auth-form-filled", "fields=${authForm.opts.joinToString { it.name }}")
                     return OC_FORM_RESULT_OK
                 }
 
@@ -109,15 +110,55 @@ class GpVpnService : VpnService() {
                 }
 
                 override fun onValidatePeerCert(msg: String): Int {
-                    reportStatus("cert", "accepting server cert: $msg")
-                    return 0 // PoC: accept server cert
+                    // TOFU pinning keyed by the actual peer hostname: the
+                    // callback also runs for gateway handshakes, whose
+                    // legitimate cert differs from the portal's, so keying
+                    // by the portal host would mismatch. Fall back to the
+                    // portal host only if getHostname() is empty/null.
+                    // First use pins+accepts, a match accepts, and a
+                    // mismatch / missing cert rejects (-1). The msg/reason
+                    // is logged, never cert data.
+                    return try {
+                        val peerHost = try { getHostname() } catch (_: Exception) { null }
+                            ?.trim()?.takeIf { it.isNotEmpty() } ?: portal
+                        val fingerprint = try {
+                            getPeerCertHash()?.trim()?.takeIf { it.isNotEmpty() }
+                        } catch (_: Exception) { null } ?: run {
+                            val der = getPeerCertDER()
+                            if (der == null || der.isEmpty()) {
+                                reportStatus("cert", "rejecting peer cert: no DER available ($msg)")
+                                return -1
+                            }
+                            MessageDigest.getInstance("SHA-1").digest(der)
+                                .joinToString(":") { "%02X".format(it) }
+                        }
+                        val stored = IdentityStore.getCertFingerprint(this@GpVpnService, peerHost)
+                        when {
+                            stored == null -> {
+                                IdentityStore.storeCertFingerprint(this@GpVpnService, peerHost, fingerprint)
+                                reportStatus("cert", "accepting peer cert on first use (pinned)")
+                                0
+                            }
+                            stored == fingerprint -> {
+                                reportStatus("cert", "accepting peer cert: fingerprint matches pin")
+                                0
+                            }
+                            else -> {
+                                reportStatus("cert", "rejecting peer cert: fingerprint mismatch")
+                                -1
+                            }
+                        }
+                    } catch (e: Exception) {
+                        reportStatus("cert", "rejecting peer cert: ${e.javaClass.simpleName}")
+                        -1
+                    }
                 }
                 override fun onProgress(level: Int, msg: String) {
                     reportStatus("openconnect", msg.trim())
                 }
             }
             this.oc = oc
-            oc.setLogLevel(LibOpenConnect.PRG_TRACE)
+            oc.setLogLevel(LibOpenConnect.PRG_INFO)
             oc.setReportedOS("android")
             oc.setLocalName(identity.computer)
             reportStatus("init", "setProtocol=${oc.setProtocol("gp")}")

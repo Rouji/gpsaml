@@ -6,6 +6,7 @@
 # cookie form fields some gateways require alongside the SAML cookie.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+REPO_ROOT=$PWD
 
 NDK=${ANDROID_NDK_ROOT:?set ANDROID_NDK_ROOT}
 NDK_BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
@@ -16,7 +17,7 @@ WORK=$PWD/native/work
 rm -rf "$WORK"; mkdir -p "$WORK"
 
 # --- OpenSSL 3.4.1 (static) ---
-curl -sL https://www.openssl.org/source/openssl-3.4.1.tar.gz -o "$WORK/openssl.tar.gz"
+curl -fsL https://www.openssl.org/source/openssl-3.4.1.tar.gz -o "$WORK/openssl.tar.gz"
 tar xf "$WORK/openssl.tar.gz" -C "$WORK"
 cd "$WORK/openssl-3.4.1"
 ./Configure android-arm64 -D__ANDROID_API__=26 --prefix="$SYSROOT" \
@@ -24,7 +25,7 @@ cd "$WORK/openssl-3.4.1"
 make -j"$(nproc)" && make install
 
 # --- libxml2 2.13.9 (static, -fPIC) ---
-curl -sL https://download.gnome.org/sources/libxml2/2.13/libxml2-2.13.9.tar.xz -o "$WORK/libxml2.tar.xz"
+curl -fsL https://download.gnome.org/sources/libxml2/2.13/libxml2-2.13.9.tar.xz -o "$WORK/libxml2.tar.xz"
 tar xf "$WORK/libxml2.tar.xz" -C "$WORK"
 cd "$WORK/libxml2-2.13.9"
 ./configure --host=aarch64-linux-android --prefix="$SYSROOT" \
@@ -38,7 +39,7 @@ make -j"$(nproc)" && make install
 # --- openconnect (static, JNI stubs) ---
 git clone --depth 1 https://github.com/openconnect/openconnect.git "$WORK/openconnect"
 cd "$WORK/openconnect"
-patch -p1 < "$PWD/../../native/openconnect-saml-passwd.patch" || true
+patch -p1 < "$REPO_ROOT/native/openconnect-saml-passwd.patch"
 ./autogen.sh
 PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig" ./configure \
     --host=aarch64-linux-android --prefix="$SYSROOT" \
@@ -51,10 +52,10 @@ PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig" ./configure \
 make -j"$(nproc)"
 
 # Link a shared library from the static archive + static deps.
-mkdir -p "$PWD/app/src/main/jniLibs/arm64-v8a"
+mkdir -p "$REPO_ROOT/app/src/main/jniLibs/arm64-v8a"
 aarch64-linux-android26-clang -shared -fPIC -Wl,-soname,libopenconnect.so \
-    -o "$PWD/app/src/main/jniLibs/arm64-v8a/libopenconnect.so" \
+    -o "$REPO_ROOT/app/src/main/jniLibs/arm64-v8a/libopenconnect.so" \
     -Wl,--whole-archive .libs/libopenconnect.a -Wl,--no-whole-archive \
     "$WORK/openssl-3.4.1/libcrypto.a" "$WORK/openssl-3.4.1/libssl.a" \
     "$WORK/libxml2-2.13.9/.libs/libxml2.a" -ldl -lz -lm
-echo "built $PWD/app/src/main/jniLibs/arm64-v8a/libopenconnect.so"
+echo "built $REPO_ROOT/app/src/main/jniLibs/arm64-v8a/libopenconnect.so"
