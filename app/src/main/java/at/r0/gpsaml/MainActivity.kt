@@ -37,6 +37,8 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         portalField = findViewById(R.id.portal)
+        getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_LAST_PORTAL, null)
+            ?.takeIf { it.isNotBlank() }?.let { portalField.setText(it) }
         statusView = findViewById(R.id.status)
         useBrowser = findViewById(R.id.use_browser)
         findViewById<Button>(R.id.connect).setOnClickListener { onConnect() }
@@ -71,6 +73,7 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Enter a portal host, e.g. vpn.example.com", Toast.LENGTH_LONG).show()
             return
         }
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_LAST_PORTAL, portal).apply()
         setStatus("prelogin", "Asking $portal for SAML prelogin…")
         thread(name = "gp-prelogin", isDaemon = true) {
             try {
@@ -227,6 +230,8 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private const val PREFS = "gpsaml"
+        private const val KEY_LAST_PORTAL = "last-portal"
         private const val REQ_SAML = 1
         private const val REQ_VPN_PREPARE = 2
         private const val REQ_NOTIFICATIONS = 3
